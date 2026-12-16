@@ -1,0 +1,18 @@
+[project]
+name = "aml-gnn"
+version = "0.1.0"
+description = "Anti-money-laundering detection on the IBM AML dataset: XGBoost vs GNN, served with FastAPI"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning", "ignore::UserWarning"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E702", "B905"]

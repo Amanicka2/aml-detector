@@ -18,8 +18,6 @@ from src.features.online import OnlineFeatureBuilder
 from src.models.train_xgb import CATEGORICAL
 from src.serving.model import XGBScorer, pick_best_xgb
 
-DB_PATH = os.environ.get("AML_DB", "data/aml.duckdb")
-MODEL_DIR = os.environ.get("AML_MODEL_DIR") or None
 MAX_BATCH = 10_000
 
 
@@ -74,8 +72,11 @@ state = {}
 @asynccontextmanager
 async def lifespan(app):
     # Load the model and open the history database once, when the server starts.
-    state["features"] = OnlineFeatureBuilder(DB_PATH)
-    state["scorer"] = XGBScorer(MODEL_DIR or pick_best_xgb(), _category_lists(DB_PATH))
+    # Both can be overridden with environment variables (the tests use this).
+    db_path = os.environ.get("AML_DB", "data/aml.duckdb")
+    model_dir = os.environ.get("AML_MODEL_DIR") or pick_best_xgb()
+    state["features"] = OnlineFeatureBuilder(db_path)
+    state["scorer"] = XGBScorer(model_dir, _category_lists(db_path))
     yield
     state.clear()
 
