@@ -15,6 +15,78 @@ import duckdb
 # Rolling windows (in hours) for the per-account graph features.
 WINDOWS = {"24h": 24, "7d": 24 * 7}
 
+# Typical (median) log amount per currency, from TRAIN only. Shared with the API.
+CURRENCY_STATS_SQL = """
+    SELECT payment_currency AS currency, median(ln(1 + amount_paid)) AS med_log_amt
+    FROM transactions WHERE split = 'train' GROUP BY ALL
+"""
+
+
+# Single source of truth for the per-account features: (name, kind, direction, window hours).
+# Both the training SQL (window functions) and the API SQL (join + group by) are generated
+# from this list, so the two can never drift apart.
+def account_feature_spec():
+    spec = []
+    for name, hours in WINDOWS.items():
+        spec += [(f"out_cnt_{name}", "count", "out", hours), (f"in_cnt_{name}", "count", "in", hours),
+                 (f"out_uniq_{name}", "uniq", "out", hours), (f"in_uniq_{name}", "uniq", "in", hours),
+                 (f"out_amt_mean_{name}", "amt", "out", hours), (f"in_amt_mean_{name}", "amt", "in", hours)]
+    spec += [("out_cnt_all", "count", "out", None), ("in_cnt_all", "count", "in", None),
+             ("acct_age_min", "age", None, None)]
+    return spec
+
+
+def window_parts():
+    """Training version: window functions over every account event."""
+    win_defs = [f"w_{n} AS (PARTITION BY account ORDER BY ts "
+                f"RANGE BETWEEN INTERVAL {h} HOURS PRECEDING AND CURRENT ROW)" for n, h in WINDOWS.items()]
+    win_defs.append("w_all AS (PARTITION BY account ORDER BY ts "
+                    "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+    wname = {h: f"w_{n}" for n, h in WINDOWS.items()} | {None: "w_all"}
+    agg = {"count": "count(*)", "uniq": "count(DISTINCT counterparty)", "amt": "avg(amt_rel)"}
+    win_cols = []
+    for name, kind, d, h in account_feature_spec():
+        if kind == "age":
+            win_cols.append(f"date_diff('minute', min(ts) OVER w_all, ts) AS {name}")
+        else:
+            win_cols.append(f"{agg[kind]} FILTER (WHERE dir = '{d}') OVER {wname[h]} AS {name}")
+    return win_cols, win_defs
+
+
+def online_agg_exprs():
+    """API version: aggregates over e = past events of the same account, r = the row being scored.
+    Same semantics as the windows above (window includes every event with e.ts <= r.ts)."""
+    agg = {"count": "count(*)", "uniq": "count(DISTINCT e.counterparty)", "amt": "avg(e.amt_rel)"}
+    cols = []
+    for name, kind, d, h in account_feature_spec():
+        if kind == "age":
+            cols.append(f"date_diff('minute', min(e.ts), r.ts) AS {name}")
+        else:
+            cond = f"e.dir = '{d}'" + (f" AND e.ts >= r.ts - INTERVAL {h} HOURS" if h else "")
+            cols.append(f"{agg[kind]} FILTER (WHERE {cond}) AS {name}")
+    return cols
+
+
+def account_feature_names():
+    return [c.split(" AS ")[-1] for c in window_parts()[0]]
+
+
+def tx_feature_exprs():
+    """Final per-transaction feature columns. Expects aliases: t = transaction row,
+    x = row with amt_rel, s / d = sender ('out') / receiver ('in') account features."""
+    names = account_feature_names()
+    return [
+        "ln(1 + t.amount_paid) AS log_amt_paid",
+        "x.amt_rel",
+        "ln(1 + t.amount_received) - ln(1 + t.amount_paid) AS log_recv_minus_paid",
+        "t.payment_format", "t.payment_currency", "t.receiving_currency",
+        "CAST(t.from_bank <> t.to_bank AS INTEGER) AS cross_bank",
+        "CAST(t.payment_currency <> t.receiving_currency AS INTEGER) AS cross_currency",
+        "CAST(t.src_id = t.dst_id AS INTEGER) AS self_transfer",
+        "hour(t.ts) AS hour", "dayofweek(t.ts) AS dow",
+    ] + [f"s.{c} AS src_{c}" for c in names] + [f"d.{c} AS dst_{c}" for c in names]
+
+
 
 def build(db_path: str, memory_limit: str = "2GB") -> None:
     con = duckdb.connect(db_path)
@@ -27,13 +99,7 @@ def build(db_path: str, memory_limit: str = "2GB") -> None:
     #    tiny, Yen is huge), so we compare each amount with the typical amount in
     #    its own currency. The "typical" value is the median log amount on the
     #    TRAIN split only, so val/test never influence it.
-    con.execute("""
-        CREATE OR REPLACE TEMP TABLE cur_stats AS
-        SELECT payment_currency AS currency,
-               median(ln(1 + amount_paid)) AS med_log_amt
-        FROM transactions WHERE split = 'train'
-        GROUP BY ALL
-    """)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE cur_stats AS {CURRENCY_STATS_SQL}")
     con.execute("""
         CREATE OR REPLACE TEMP TABLE tx AS
         SELECT t.tx_id, t.ts, t.src_id, t.dst_id, t.split, t.is_laundering,
@@ -52,29 +118,7 @@ def build(db_path: str, memory_limit: str = "2GB") -> None:
         SELECT tx_id, ts, dst_id, src_id, 'in', amt_rel FROM tx
     """)
 
-    win_cols = []
-    win_defs = []
-    for name, hours in WINDOWS.items():
-        w = f"w_{name}"
-        win_defs.append(
-            f"{w} AS (PARTITION BY account ORDER BY ts "
-            f"RANGE BETWEEN INTERVAL {hours} HOURS PRECEDING AND CURRENT ROW)"
-        )
-        win_cols += [
-            f"count(*) FILTER (WHERE dir = 'out') OVER {w} AS out_cnt_{name}",
-            f"count(*) FILTER (WHERE dir = 'in')  OVER {w} AS in_cnt_{name}",
-            f"count(DISTINCT counterparty) FILTER (WHERE dir = 'out') OVER {w} AS out_uniq_{name}",
-            f"count(DISTINCT counterparty) FILTER (WHERE dir = 'in')  OVER {w} AS in_uniq_{name}",
-            f"avg(amt_rel) FILTER (WHERE dir = 'out') OVER {w} AS out_amt_mean_{name}",
-            f"avg(amt_rel) FILTER (WHERE dir = 'in')  OVER {w} AS in_amt_mean_{name}",
-        ]
-    win_defs.append("w_all AS (PARTITION BY account ORDER BY ts "
-                    "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
-    win_cols += [
-        "count(*) FILTER (WHERE dir = 'out') OVER w_all AS out_cnt_all",
-        "count(*) FILTER (WHERE dir = 'in')  OVER w_all AS in_cnt_all",
-        "date_diff('minute', min(ts) OVER w_all, ts) AS acct_age_min",
-    ]
+    win_cols, win_defs = window_parts()
 
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE acct_feats AS
@@ -86,23 +130,10 @@ def build(db_path: str, memory_limit: str = "2GB") -> None:
 
     # 3) Join the sender's view (dir = 'out') and the receiver's view (dir = 'in')
     #    back onto each transaction, next to the plain transaction columns.
-    feat_names = [c.split(" AS ")[-1] for c in win_cols]
-    src_cols = ", ".join(f"s.{c} AS src_{c}" for c in feat_names)
-    dst_cols = ", ".join(f"d.{c} AS dst_{c}" for c in feat_names)
     con.execute(f"""
         CREATE OR REPLACE TABLE features AS
-        SELECT
-            t.tx_id, t.split, t.is_laundering, t.ts,
-            ln(1 + t.amount_paid)     AS log_amt_paid,
-            x.amt_rel,
-            ln(1 + t.amount_received) - ln(1 + t.amount_paid) AS log_recv_minus_paid,
-            t.payment_format, t.payment_currency, t.receiving_currency,
-            CAST(t.from_bank <> t.to_bank AS INTEGER)                    AS cross_bank,
-            CAST(t.payment_currency <> t.receiving_currency AS INTEGER) AS cross_currency,
-            CAST(t.src_id = t.dst_id AS INTEGER)                         AS self_transfer,
-            hour(t.ts) AS hour, dayofweek(t.ts) AS dow,
-            {src_cols},
-            {dst_cols}
+        SELECT t.tx_id, t.split, t.is_laundering, t.ts,
+               {', '.join(tx_feature_exprs())}
         FROM transactions t
         JOIN tx x USING (tx_id)
         JOIN acct_feats s ON s.tx_id = t.tx_id AND s.dir = 'out'
@@ -111,7 +142,7 @@ def build(db_path: str, memory_limit: str = "2GB") -> None:
     """)
     n, ncol = con.execute(
         "SELECT count(*), (SELECT count(*) FROM information_schema.columns WHERE table_name='features') FROM features"
-    ).fetchone()
+    ).fetchall()[0]
     print(f"[{time.time() - t0:5.1f}s] features table: {n:,} rows x {ncol} columns")
     con.close()
 

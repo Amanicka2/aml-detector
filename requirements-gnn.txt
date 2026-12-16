@@ -1,0 +1,4 @@
+# Extra packages for the GNN (step 3). Not needed to run the API.
+-r requirements.txt
+torch>=2.2
+torch_geometric>=2.5
