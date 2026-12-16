@@ -59,7 +59,7 @@ def load_split(con, split, cols, cat_maps):
         else:
             exprs.append(f"CAST({c} AS FLOAT) AS {c}")
     where = f"WHERE split = '{split}'"
-    n = con.execute(f"SELECT count(*) FROM features {where}").fetchone()[0]
+    n = con.execute(f"SELECT count(*) FROM features {where}").fetchall()[0][0]
     X = np.empty((n, len(cols)), dtype=np.float32)
     y = np.empty(n, dtype=np.int8)
     ts = np.empty(n, dtype="datetime64[us]")
@@ -77,7 +77,7 @@ def load_split(con, split, cols, cat_maps):
     return X, y, ts
 
 
-def main(db_path, max_rounds, scale_pos_weight):
+def main(db_path, max_rounds, scale_pos_weight, seed=42, out_dir="artifacts/xgb"):
     con = duckdb.connect(db_path, read_only=True)
     con.execute("SET memory_limit = '1GB'")
     t0 = time.time()
@@ -101,10 +101,10 @@ def main(db_path, max_rounds, scale_pos_weight):
     con.close()
     n_features = len(cols)
 
-    params = {**PARAMS, "scale_pos_weight": scale_pos_weight}
+    params = {**PARAMS, "scale_pos_weight": scale_pos_weight, "seed": seed}
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment("aml-baselines")
-    with mlflow.start_run(run_name="xgboost_tabular_graphfeats"):
+    with mlflow.start_run(run_name=f"xgboost_seed{seed}"):
         mlflow.log_params({**params, "max_rounds": max_rounds, "n_features": n_features})
         booster = xgb.train(
             params, dtr, num_boost_round=max_rounds,
@@ -133,7 +133,7 @@ def main(db_path, max_rounds, scale_pos_weight):
         mlflow.log_metric("threshold", thr)
 
         imp = pd.Series(booster.get_score(importance_type="gain")).sort_values(ascending=False)
-        out = Path("artifacts/xgb")
+        out = Path(out_dir)
         out.mkdir(parents=True, exist_ok=True)
         booster.save_model(out / "model.json")
         imp.to_csv(out / "feature_importance_gain.csv", header=["gain"])
@@ -151,5 +151,7 @@ if __name__ == "__main__":
     p.add_argument("--db", default="data/aml.duckdb")
     p.add_argument("--max-rounds", type=int, default=1000)
     p.add_argument("--scale-pos-weight", type=float, default=1.0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out", default="artifacts/xgb")
     a = p.parse_args()
-    main(a.db, a.max_rounds, a.scale_pos_weight)
+    main(a.db, a.max_rounds, a.scale_pos_weight, a.seed, a.out)

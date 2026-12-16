@@ -85,7 +85,7 @@ def main(a):
     opt = torch.optim.Adam(model.parameters(), lr=a.lr, weight_decay=1e-5)
     loss_fn = nn.BCEWithLogitsLoss()
     fanouts = tuple(a.fanouts)
-    out = Path("artifacts/gnn")
+    out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     ckpt_path = out / "checkpoint.pt"
     gen = torch.Generator().manual_seed(a.seed)
@@ -107,7 +107,7 @@ def main(a):
 
     mlflow.set_tracking_uri("sqlite:///mlflow.db")
     mlflow.set_experiment("aml-baselines")
-    with mlflow.start_run(run_id=st["run_id"], run_name=None if st["run_id"] else "gnn_gine_edge_updates") as run:
+    with mlflow.start_run(run_id=st["run_id"], run_name=None if st["run_id"] else f"gnn_seed{a.seed}") as run:
         if st["run_id"] is None:
             st["run_id"] = run.info.run_id
             mlflow.log_params({k: str(v) for k, v in vars(a).items()})
@@ -221,5 +221,6 @@ if __name__ == "__main__":
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--time-budget", type=float, default=150, help="seconds before checkpointing and exiting")
+    p.add_argument("--out", default="artifacts/gnn")
     p.add_argument("--fresh", action="store_true", help="ignore any existing checkpoint")
     main(p.parse_args())
