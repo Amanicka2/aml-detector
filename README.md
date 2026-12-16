@@ -1,6 +1,6 @@
 # Anti-Money-Laundering Detection: XGBoost vs Graph Neural Networks
 
-[![CI](https://github.com/Amanicka2/aml-gnn/actions/workflows/ci.yml/badge.svg)](https://github.com/Amanicka2/aml-gnn/actions/workflows/ci.yml)
+[![CI](https://github.com/Amanicka2/aml-detector/actions/workflows/ci.yml/badge.svg)](https://github.com/Amanicka2/aml-detector/actions/workflows/ci.yml)
 
 Detecting laundering transactions in IBM's synthetic AML benchmark (**HI-Small: 5,078,345 transactions, 515,088 accounts, 5,177 laundering, 0.10%**). I compare a gradient-boosted tree model with hand-built, leak-free graph features against a GNN that learns the transaction graph directly, check both against published results, break the errors down by laundering pattern, and serve the winning model through a tested FastAPI endpoint.
 
